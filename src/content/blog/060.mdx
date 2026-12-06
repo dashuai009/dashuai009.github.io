@@ -10,6 +10,8 @@ lang: "zh"
 
 **mini-neptune 是我们为 Burn 框架开发的算子自动融合的插件。** 我们复现了 [neptune](https://arxiv.org/abs/2510.08726) 的核心理论，将存在数据依赖关系的reduce运算，比如online sfotmax，进行自动融合。
 
+仓库地址：![mini-neptune](https://github.com/mininfer/mini-neptune)
+
 通常，框架侧会将如下常用函数实现为更高效的 online 的计算流程：
 ```rust
 let y = burn::tensor::activation::softmax(x, 1);
@@ -37,9 +39,9 @@ for i in range(M):
 for i in range(M):
     m, s = -inf, 0.0
     for j in range(N):    # 第 1 趟：在线更新行最大值和指数和
-        v = x[i, j]
+        c = x[i, j]
         m_next = max(m, v)
-        s = s * exp(m - m_next) + exp(v - m_next)
+        s = s * exp(m - m_next) + exp(c - m_next)
         m = m_next
 
     for j in range(N):    # 第 2 趟：归一化写回
@@ -73,7 +75,7 @@ for i in range(M):
 5. **迭代标签**：$X[\phi(\mathbf{i})]^{\langle j \rangle}$ 表示归约槽位 $X[\phi(\mathbf{i})]$ 在第 $j$ 次归约迭代刚完成时存储的值。
 
 
-### repair
+### 问题描述
 
 考虑一个消费者归约循环 $L_t$，它读取 $N$ 个上游**生产者归约**的结果 $\mathbf{r}(\mathbf{i}) = (X_{r_1}[\phi_{r_1}(\mathbf{i})], \dots, X_{r_N}[\phi_{r_N}(\mathbf{i})]) \in \mathcal{X}^N$（仅以映射轴 $\mathbf{i}$ 为索引）和 $M$ 个**非归约输入** $\mathbf{c}(\mathbf{i}, \mathbf{j}) \in \mathcal{X}^M$（[Neptune 第 4.2 节，公式 6–9](https://arxiv.org/html/2510.08726v2#S4.E6)）：
 
@@ -84,7 +86,7 @@ X_t[\phi_t(\mathbf{i})] = X_t[\phi_t(\mathbf{i})] \mathbin{\odot_f} g\bigl(\math
 \right\}.
 $$
 
-我们要寻找一个**归约修正函数** $h : \mathcal{X} \times \mathcal{X}^N \times \mathcal{X}^N \to \mathcal{X}$，它把部分累积值 $t$（在旧生产者状态 $\mathbf{r}$ 下计算得到）映射为新生产者状态 $\mathbf{r}'$ 下的部分累积值，无需重新读取 $\mathbf{c}$。只要 $h$ 在其定义域上满足以下两条代数公理，它就是有效的：
+我们要寻找一个**归约修正函数** $h : \mathcal{X} \times \mathcal{X}^N \times \mathcal{X}^N \to \mathcal{X}$，它把部分累积值 $t$（在旧生产者状态 $\mathbf{r}$ 下计算得到）映射为新生产者状态 $\mathbf{r}'$ 下的部分累积值，无需重新读取 $\mathbf{c}$。*只要 $h$ 在其定义域上满足以下两条代数公理，它就是有效的*：
 
 - **公理 1（参数替换）**：
   $$
@@ -168,81 +170,40 @@ for i in range(M):
         out[i, j] = g(r, x[i, j]) / t
 ```
 
-Neptune 从单个样本入手。假设一行输入非空且每个值都有限。在实数运算下，已知某一项的贡献 $y=e^{c-r}$，就能反推出 $c=\log y+r$。把它代回新基准下的表达式，样本 $c$ 就消去了。
-
-$$
-g(r',c)=e^{\log y+r-r'}=y\,e^{r-r'}.
-$$
-
-这给出了候选修正函数。推导时用到的对数也随之消去，生成的代码只需要计算缩放因子，再做一次乘法。
-
-为什么一项的修正公式能直接用在整行的部分和上？论文给出了两个可以分别检查的条件。[Neptune §4.1，公式 3–5](https://arxiv.org/html/2510.08726v2#S4.SS1)
-
-1. **修正单项等价于换用新基准重算。** $h(g(r,c),r,r')=g(r',c)$。
-2. **修正与合并可以交换顺序。** $h(f(a,b),r,r')=f(h(a,r,r'),h(b,r,r'))$。
-
-对 Softmax，第二条就是乘法对加法的分配律。所有旧项都乘上同一个因子，因此对总和乘一次就够了。初始空和为零，缩放后仍为零。这也解释了为什么两个 GPU 线程可以各自处理一段输入，最后只交换局部最大值和部分和。
-
 
 ## 使用情况举例
 
-| 算子 / 情形 | 归约运算符 $f$ | 归约项 $g$ | 前缀 $t$ | 状态 $r \to r'$ | 换元 $C$ / 辅助统计量 $\mathbf{a}$ | 修正函数 $h$ 与定义域条件 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **在线 Softmax** | $a + b$ | $e^{c - r}$ | $\sum_{k \in A} e^{c_k - r}$ | 最大值 $r \to r'$ | $c = x_j$ | $h = t e^{r - r'}$ |
-| **RMSNorm $\to$ 最大值** | $\max(a, b)$ | $c / \sqrt{r + \varepsilon}$ | $\max_{k \in A} g(r, c_k)$ | 平方均值 $r \to r'$ | $c = x_j,\; \varepsilon > 0$ | $h = t \sqrt{r + \varepsilon} / \sqrt{r' + \varepsilon}$（$r, r' \ge 0$ 保证斜率为正） |
-| **注意力值向量加权求和** | $a + b$ | $v e^{z - r}$ | $\sum_{k \in A} v_k e^{z_k - r}$ | 分数最大值 $r \to r'$ | $C = v e^z,\; g_0 = e^{-r} C$ | $h = t e^{r - r'}$（在循环内按 $v e^{z - r'}$ 计算） |
-| **Performer 注意力** | $a + b$ | $\alpha e^{c_1 - r_1 - \beta c_2 c_3} / r_2$ | $\sum_{k \in A} g(\mathbf{r}, \mathbf{c}_k)$ | $(r_1, r_2) \to (r'_1, r'_2)$ | $C = \alpha e^{c_1 - \beta c_2 c_3}$ | $h = t (r_2 / r'_2) e^{r_1 - r'_1}$（$r_2, r'_2 \ne 0$） |
-| **数值稳定的 $L^2$ 范数** | $a + b$ | $(c / r)^2$ | $\sum_{k \in A} (c_k / r)^2$ | 绝对值的最大值 $r \to r'$ | $c = \lvert x_j \rvert \ge 0$ | $h = t (r / r')^2$（要求 $r, r' > 0$） |
-| **平方 ReLU 指数和** | $a + b$ | $e^{r - \operatorname{relu}(c)^2}$ | $\sum_{k \in A} g(r, c_k)$ | 标量 $r \to r'$ | $C = \operatorname{relu}(c)^2$ | $h = t e^{r' - r}$ |
-| **平移求和** *（单独不可解）* | $a + b$ | $c + r$ | $\sum_{k \in A} (c_k + r)$ | 偏移量 $r \to r'$ | 缺少计数：$[0]$ 和 $[0,0]$ 都得到 $t=0$（此时 $r=0$） | 不存在 $h(t, r, r')$，加入 $\mathbf{a} = n$ 后可得 $t + n(r' - r)$ |
-| **一般平方差** *（单独不可解）* | $a + b$ | $(c - r)^2$ | $\sum_{k \in A} (c_k - r)^2$ | 任意参考值 $r \to r'$ | 符号丢失：$c = \pm 1$ 都得到 $t = 1$（此时 $r = 0$） | 不存在 $h(t, r, r')$，加入 $(n, u)$ 后可得 $t + 2(r - r')u + n(r - r')^2$ |
-| **过零缩放** *（在 $0$ 处不可解）* | $a + b$ | $r c$ | $r \sum_{k \in A} c_k$ | 缩放因子 $r \to r'$ | $r = 0$ 会抹去 $\sum c_k$ 的信息（$c=1$ 和 $c=2$ 都得到 $t=0$） | 要求 $r \ne 0$（$h = t r' / r$）或保留原始和 $S_1 = \sum c_k$ |
-| **Chan / Welford 方差**（[特例](auxiliary-statistics-repair.md#chan-welford)） | $a + b$ | $(c - \mu)^2$ | $\sum_{k \in A} (c_k - \mu)^2$ | 同源均值 $\mu \to \mu'$ | $\mathbf{a} = n = \lvert A \rvert$，不变量 $S_1 = n\mu \implies u = 0$ | $h(t, \mu, \mu', n) = t + n(\mu - \mu')^2$ |
+| 算子 / 情形 | 算子公式 | 归约运算符 $f$ | 归约项 $g$ | 前缀 $t$ | 状态 $r \to r'$ | 换元 $C$ / 辅助统计量 $\mathbf{a}$ | 修正函数 $h$ 与定义域条件 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **在线 Softmax** | $y_j = \frac{e^{x_j-r}}{\sum_k e^{x_k-r}},\quad r = \max_k x_k$ | $a + b$ | $e^{c - r}$ | $\sum_{k \in A} e^{c_k - r}$ | 最大值 $r \to r'$ | $c = x_j$ | $h = t e^{r - r'}$ |
+| **RMSNorm $\to$ 最大值** | $y = \max_j \frac{x_j}{\sqrt{r+\varepsilon}},\quad r = \operatorname{mean}_j(x_j^2)$ | $\max(a, b)$ | $c / \sqrt{r + \varepsilon}$ | $\max_{k \in A} g(r, c_k)$ | 平方均值 $r \to r'$ | $c = x_j,\; \varepsilon > 0$ | $h = t \sqrt{r + \varepsilon} / \sqrt{r' + \varepsilon}$（$r, r' \ge 0$ 保证斜率为正） |
+| **注意力值向量加权求和** | $y = \sum_j e^{z_j-r}v_j,\quad r = \max_j z_j$ | $a + b$ | $v e^{z - r}$ | $\sum_{k \in A} v_k e^{z_k - r}$ | 分数最大值 $r \to r'$ | $C = v e^z,\; g_0 = e^{-r} C$ | $h = t e^{r - r'}$（在循环内按 $v e^{z - r'}$ 计算） |
+| **Performer 注意力** | $y_i = \frac{\sum_j w_{ij}v_j}{\sum_j w_{ij}},\quad w_{ij} = \psi(q_i)^\top\psi(k_j)$，其中 $\psi$ 是随机特征映射。 | $a + b$ | $\alpha e^{c_1 - r_1 - \beta c_2 c_3} / r_2$ | $\sum_{k \in A} g(\mathbf{r}, \mathbf{c}_k)$ | $(r_1, r_2) \to (r'_1, r'_2)$ | $C = \alpha e^{c_1 - \beta c_2 c_3}$ | $h = t (r_2 / r'_2) e^{r_1 - r'_1}$（$r_2, r'_2 \ne 0$） |
+| **数值稳定的 $L^2$ 范数** | $y = r\sqrt{\sum_j (x_j/r)^2},\quad r = \max_j \lvert x_j \rvert$。当 $r=0$ 时，$y=0$。 | $a + b$ | $(c / r)^2$ | $\sum_{k \in A} (c_k / r)^2$ | 绝对值的最大值 $r \to r'$ | $c = \lvert x_j \rvert \ge 0$ | $h = t (r / r')^2$（要求 $r, r' > 0$） |
+| **平方 ReLU 指数和** | $y = \sum_j e^{r-\operatorname{relu}(c_j)^2}$ | $a + b$ | $e^{r - \operatorname{relu}(c)^2}$ | $\sum_{k \in A} g(r, c_k)$ | 标量 $r \to r'$ | $C = \operatorname{relu}(c)^2$ | $h = t e^{r' - r}$ |
+| **平移求和** *（单独不可解）* | $y = \sum_j (c_j+r)$ | $a + b$ | $c + r$ | $\sum_{k \in A} (c_k + r)$ | 偏移量 $r \to r'$ | 缺少计数：$[0]$ 和 $[0,0]$ 都得到 $t=0$（此时 $r=0$） | 不存在 $h(t, r, r')$，加入 $\mathbf{a} = n$ 后可得 $t + n(r' - r)$ |
+| **例外：一般平方差** *（单独不可解）* | $y = \sum_j (c_j-r)^2$ | $a + b$ | $(c - r)^2$ | $\sum_{k \in A} (c_k - r)^2$ | 任意参考值 $r \to r'$ | 符号丢失：$c = \pm 1$ 都得到 $t = 1$（此时 $r = 0$） | 不存在 $h(t, r, r')$，加入 $(n, u)$ 后可得 $t + 2(r - r')u + n(r - r')^2$ |= t + n(\mu - \mu')^2$ |
 
 
 ## 扩展适用情况
 
-如果 $g$ 对样本可逆，就可以像上面那样先求逆，再代入新基准。对一部分不可逆的表达式，Neptune 还能通过换元找到修正公式。论文也给出了一个求解器未能自动处理的例子，即同时计算均值和方差。Welford 算法已经说明这件事可以单趟完成，问题在于编译器怎样从原始表达式推导出这种算法。[Neptune §4.2](https://arxiv.org/html/2510.08726v2#S4.SS2)
 
-### 方差
+论文也给出了一个还不能自动处理的例子[Neptune §4.2](https://arxiv.org/html/2510.08726v2#S4.SS2)：计算方差, $\mu_N=\frac1N\sum_{i=1}^{N}x_i,t_N=\sum_{i=1}^{N}(x_i-\mu_N)^2$。而已有 Welford 算法表明，我们还是可以通过在一次扫描中同时更新平均值 $\mu_N$ 和 方差$t_N$。[Welford, 1962](https://doi.org/10.1080/00401706.1962.10490022)。
 
-设一块数据 $B$ 的均值为 $m$，离差平方和为 $S_B(m)=\sum_{i\in B}(x_i-m)^2$。考虑两块数据 `[0, 0]` 和 `[0, 0, 0]`。它们的均值和离差平方和都是零。现在把计算中心移到 1，前一块的平方和变成 2，后一块变成 3。
-
-如果沿用上面的 `h(t, r, r_next)`，两次调用拿到的参数都是 `(0, 0, 1)`，却要给出不同结果。**缺少的信息是样本数。**
-
-令 $\delta=m-m'$，将新中心下的平方项展开，再按块求和。
+具体来说 neptune 的方法没有用循环的“循环次数$j$” 这个信息。
 
 $$
-S_B(m')=S_B(m)+2\delta\sum_{i\in B}(x_i-m)+|B|\delta^2.
+\begin{align}
+\mu_{j+1}&=\mu_j+\frac{x-\mu_j}{j+1}.\\
+t_{j+1}&=\underbrace{t_j+j(\mu_j-\mu_{j+1})^2}_{\text{把旧平方和修正到新均值}}
++\underbrace{(x-\mu_{j+1})^2}_{\text{新样本的贡献}}.
+\end{align}
 $$
 
-因为 $m$ 恰好是这批样本的均值，中间那一项为零。只要知道旧块的样本数 $n=|B|$，修正函数就可以写成
-
-```python
-def h(t, m, m_next, n):
-    return t + n * (m - m_next) ** 2
-```
-
-这里的 `n` 只统计已经进入 `t` 的样本。加入新样本时，先用旧计数修正历史和，再加上新样本相对于新均值的平方偏差。NeptuneCAS 在 Lean 中验证了这条公式，也检查了它依赖的两个前提，即均值与平方和来自同一批样本，且计数可以精确表示。
-
-### 带权中心化需要额外计算权重和
-
-有些统计量可以直接从分块大小得到，有些则要从数据里算出来。例如，下面这段 Burn 代码先求每行均值，再按权重累加每个元素与均值的差。
-
-```rust
-let centered = x.clone() - x.mean_dim(1);
-let u = (q * centered).sum_dim(1);
-```
-
-把中心从 $m$ 移到 $m'$，第 $i$ 项就增加 $q_i(m-m')$。要修正整块的结果，还需要这批样本的权重和 $\sum_i q_i$。取初始中心为零，可以得到
-
-$$
-u=\sum_i q_i x_i-\frac{\sum_i x_i}{N}\sum_i q_i.
-$$
-
-右侧三个求和彼此独立，可以放进一次归约。这是 mini-neptune 已经接入 Burn 的一项改写。我们的集成测试用两个形状为 `[128, 256]` 的 0/1 张量执行这段计算，同时检查输出和实际编译的 IR。改写前有两个各返回一个值的 `linalg.reduce`，改写后只有一个，返回三个值。**多维护一个权重和，消除了等待最终均值再扫描输入的依赖。**
 
 ## 具体实现
+
+代码：![mini-neptune](https://github.com/mininfer/mini-neptune.git)
 
 ### Burn 上的 fuser 插件
 
@@ -270,12 +231,11 @@ Rust 端把归约表达式、变量角色、定义域和已经确认的样本关
 
 ### MiniMax H3 的性能数据
 
-【放一个github的文档链接，mininfer】
+我们用 Rust 和 Burn 实现了 ![`minimax-h3`的推理引擎](https://github.com/mininfer/minimax-h3)，默认启用 mini-neptune。下表是在 case 01 的性能测试数据：
 
-我们用 Rust 和 Burn 实现了 `minimax-h3`，默认启用 mini-neptune。下表是  case 01 的性能测试数据：
-
-| 阶段 | 关闭插件 | 启用插件 | 节省时间 |
-| --- | ---: | ---: | ---: |
-| 9 次 DiT 去噪 | 86.32 秒 | 58.02 秒 | 28.30 秒 |
-| 视频解码 | 16.77 秒 | 12.31 秒 | 4.46 秒 |
-| 端到端生成 | 125.35 秒 | 93.64 秒 | 31.71 秒 |
+| Metric | ComfyUI | Our engine, Mini-Neptune disabled | Our engine, Mini-Neptune enabled |
+| :--- | ---: | ---: | ---: |
+| End-to-end generation | 232.79 s | 125.35 s | **93.64 s** |
+| Denoising (9 steps) | 164.66 s | 86.32 s | 58.02 s |
+| Video decoding | 27.27 s | 16.77 s | 12.31 s |
+| Peak unified memory | 44.12 GiB | 38.02 GiB | 38.02 GiB |
