@@ -1,0 +1,281 @@
+---
+title: "mininfer: 使用 burn 实现模型推理"
+pubDate: 2026-12-6
+description: "我们复现了 [neptune](https://arxiv.org/abs/2510.08726) 的核心理论，将存在数据依赖关系的reduce运算，比如online sfotmax，进行自动融合。"
+author: "dashuai009"
+tags: ["Burn", "Rust", "MiniMax H3"]
+category: "burn"
+lang: "zh"
+---
+
+**mini-neptune 是我们为 Burn 框架开发的算子自动融合的插件。** 我们复现了 [neptune](https://arxiv.org/abs/2510.08726) 的核心理论，将存在数据依赖关系的reduce运算，比如online sfotmax，进行自动融合。
+
+通常，框架侧会将如下常用函数实现为更高效的 online 的计算流程：
+```rust
+let y = burn::tensor::activation::softmax(x, 1);
+```
+对应的原始计算逻辑如下：
+
+
+```python
+for i in range(M):
+    m = -inf
+    for j in range(N):    # loop1（生产者归约）：求行最大值 m
+        m = max(m, x[i, j])
+
+    s = 0.0
+    for j in range(N):    # loop2（消费者归约）：依赖loop1最终的 m 求指数和
+        s += exp(x[i, j] - m)
+
+    for j in range(N):    # loop3（后处理映射）：归一化写回
+        out[i, j] = exp(x[i, j] - m) / s
+```
+
+而 `online softmax` 的计算过程可以这么实现：
+
+```python
+for i in range(M):
+    m, s = -inf, 0.0
+    for j in range(N):    # 第 1 趟：在线更新行最大值和指数和
+        v = x[i, j]
+        m_next = max(m, v)
+        s = s * exp(m - m_next) + exp(v - m_next)
+        m = m_next
+
+    for j in range(N):    # 第 2 趟：归一化写回
+        out[i, j] = exp(x[i, j] - m) / s
+```
+
+当最大值从 `m` 增大到 `m_next` 时，之前每一项的指数都要减去同一个差值。把这个变化提到求和符号外，只需将旧的指数和 `s` 乘以 `exp(m - m_next)`，再加上当前项。这个乘法就是 Softmax 的修正项。
+
+
+而论文 `neptune` 提出了一种自动计算 `repair` 项的方法，类似的问题可以让编译器自动融合具备依赖关系的多个 `reduction` 运算。
+
+## Neptune 的 Break-and-Repair
+
+以下来自于原论文：
+
+### 记号
+
+我们直接引入部分记号及说明：
+
+1. **仿射访问函数**：$\phi(\mathbf{i})$ 将迭代向量 $\mathbf{i}$ 映射到张量坐标 $X[\phi(\mathbf{i})]$。
+2. **循环嵌套**：$\text{nest}(\mathbf{i} : \mathbf{n}) \{ s \}$ 表示 $K$ 层完全嵌套的循环，各层循环的下界已规范化为 $0$，上界为 $\mathbf{n} = (n_1, \dots, n_K)$。按字典序，前驱为 $\text{prev}(\mathbf{i})$，后继为 $\text{next}(\mathbf{i})$。
+3. **归约循环嵌套**：将各轴划分为外层的**映射循环** $(\mathbf{i} : \mathbf{n})$ 和内层的**归约循环** $(\mathbf{j} : \mathbf{m})$：
+   $$
+   \text{rnest}(\mathbf{i} : \mathbf{n},\; \mathbf{j} : \mathbf{m}) \Bigl\{\; X[\phi(\mathbf{i})] = X[\phi(\mathbf{i})] \mathbin{\odot_f} \text{expr}(\mathbf{i}, \mathbf{j}) \;\Bigr\}
+   $$
+   其中，$\odot_f$ 是满足**结合律**的二元归约运算符（$(a \mathbin{\odot_f} b) \mathbin{\odot_f} c = a \mathbin{\odot_f} (b \mathbin{\odot_f} c)$，例如 $+$、$\max$、$\min$、$\times$）。
+4. **显式归约形式**：
+   $$
+   \mathcal{R}\bigl(f,\; 0 \preceq \mathbf{j} \preceq \mathbf{j}_0,\; g(\mathbf{i}, \mathbf{j})\bigr) \;:=\; g(\mathbf{i}, 0) \mathbin{\odot_f} g(\mathbf{i}, 1) \mathbin{\odot_f} \cdots \mathbin{\odot_f} g(\mathbf{i}, \mathbf{j}_0).
+   $$
+5. **迭代标签**：$X[\phi(\mathbf{i})]^{\langle j \rangle}$ 表示归约槽位 $X[\phi(\mathbf{i})]$ 在第 $j$ 次归约迭代刚完成时存储的值。
+
+
+### repair
+
+考虑一个消费者归约循环 $L_t$，它读取 $N$ 个上游**生产者归约**的结果 $\mathbf{r}(\mathbf{i}) = (X_{r_1}[\phi_{r_1}(\mathbf{i})], \dots, X_{r_N}[\phi_{r_N}(\mathbf{i})]) \in \mathcal{X}^N$（仅以映射轴 $\mathbf{i}$ 为索引）和 $M$ 个**非归约输入** $\mathbf{c}(\mathbf{i}, \mathbf{j}) \in \mathcal{X}^M$（[Neptune 第 4.2 节，公式 6–9](https://arxiv.org/html/2510.08726v2#S4.E6)）：
+
+$$
+\operatorname{rnest}(\mathbf{i}:\mathbf{n},\;\mathbf{j}:\mathbf{m})
+\left\{
+X_t[\phi_t(\mathbf{i})] = X_t[\phi_t(\mathbf{i})] \mathbin{\odot_f} g\bigl(\mathbf{r}(\mathbf{i}),\;\mathbf{c}(\mathbf{i},\mathbf{j})\bigr)
+\right\}.
+$$
+
+我们要寻找一个**归约修正函数** $h : \mathcal{X} \times \mathcal{X}^N \times \mathcal{X}^N \to \mathcal{X}$，它把部分累积值 $t$（在旧生产者状态 $\mathbf{r}$ 下计算得到）映射为新生产者状态 $\mathbf{r}'$ 下的部分累积值，无需重新读取 $\mathbf{c}$。只要 $h$ 在其定义域上满足以下两条代数公理，它就是有效的：
+
+- **公理 1（参数替换）**：
+  $$
+  h\bigl(g(\mathbf{r}, \mathbf{c}),\; \mathbf{r},\; \mathbf{r}'\bigr) = g(\mathbf{r}', \mathbf{c}), \qquad \forall \mathbf{r}, \mathbf{r}' \in \mathcal{X}^N,\; \mathbf{c} \in \mathcal{X}^M.
+  $$
+- **公理 2（对 $f$ 的分配律 / 幺半群同态）**：
+  $$
+  h\bigl(x \mathbin{\odot_f} y,\; \mathbf{r},\; \mathbf{r}'\bigr) = h(x, \mathbf{r}, \mathbf{r}') \;\mathbin{\odot_f}\; h(y, \mathbf{r}, \mathbf{r}'), \qquad \forall x, y \in \mathcal{X},\; \mathbf{r}, \mathbf{r}' \in \mathcal{X}^N.
+  $$
+
+公理 2 将一次修正分配到已归约的前缀 $g(\mathbf{r}_0, \mathbf{c}_1) \mathbin{\odot_f} g(\mathbf{r}_0, \mathbf{c}_2)$ 的各项上，公理 1 则将每一项中的 $\mathbf{r}_0$ 替换为 $\mathbf{r}_1$。
+
+
+### 合成候选修正函数
+
+1. **步骤 1　通过部分求逆满足公理 1（论文公式 5）**：
+   对于标量输入 $c$，若 $g(\mathbf{r}, c) = t$ 关于 $c$ 可逆，且其部分逆函数为 $c = g_c^{-1}(\mathbf{r}, t)$，则令
+   $$
+   h(t, \mathbf{r}, \mathbf{r}') := g\bigl(\mathbf{r}',\; g_c^{-1}(\mathbf{r}, t)\bigr)
+   $$
+   按此构造即可满足公理 1。对于 Softmax（$f = +$，$g(r, c) = \exp(c - r)$），由 $c = r + \ln t$ 可得 $h(t, r, r') = \exp((r + \ln t) - r') = t \cdot \exp(r - r')$。
+2. **步骤 2　用公理 2 筛除不符合条件的求逆结果**：
+   仅靠部分求逆无法保证分配律成立。当 $f = +$ 且 $g(r, c) = c + r$ 时，求逆得到 $h(t, r, r') = t - r + r'$。当 $r' \ne r$ 时，它不满足公理 2：
+   $$
+   h(x + y, r, r') = x + y + (r' - r) \neq (x + r' - r) + (y + r' - r) = x + y + 2(r' - r).
+   $$
+   如果不记录项数 $k$（一个[辅助统计量](auxiliary-statistics-repair.md)），仅凭 $t$ 无法确定要加上多少个 $r' - r$。
+3. **步骤 3　对非单射项和多输入项进行换元（论文第 4.2 节）**：
+   实际的机器学习内核经常对 $\mathbf{c}$ 应用不可逆或具有多个输入的表达式，例如 $g(r, c) = \exp(r - \operatorname{relu}^2(c))$，或 SoftCap Attention 中的 $g(m, (q, k, b)) = \exp(\tau \tanh(q \cdot k / \tau) + b - m)$。由于 $\mathbf{c}$ 在状态更新 $\mathbf{r} \to \mathbf{r}'$ 的过程中保持不变，可以将与状态无关的极大子表达式折叠为单个符号 $C := g_c(\mathbf{c})$，使得 $g(\mathbf{r}, \mathbf{c}) \equiv g_0(\mathbf{r}, C)$。这样就只需对外层函数 $g_0$ 求逆：
+   $$
+   h(t, \mathbf{r}, \mathbf{r}') = g_0\bigl(\mathbf{r}',\; g_0^{-1}(\mathbf{r}, t)\bigr).
+   $$
+   > **可分离情形的快速路径**：拆分 $\exp(A + B) = \exp(A)\exp(B)$ 可以揭示 `Sum` 的**乘法可分离性** $g_0(\mathbf{r}, C) = \alpha(\mathbf{r})\beta(C)$（$h = t \cdot \alpha(\mathbf{r}') / \alpha(\mathbf{r})$，其中 $\alpha(\mathbf{r}) \ne 0$）以及 `Max`/`Min` 的**加法可分离性** $g_0(\mathbf{r}, C) = \alpha(\mathbf{r}) + \beta(C)$（$h = t - \alpha(\mathbf{r}) + \alpha(\mathbf{r}')$），无需对 $\beta(C)$ 求逆。
+
+
+### 引理 4.3（标签更新引理）
+
+固定外层映射坐标 $\mathbf{i}$，记 $C_j := C[\phi_c(\mathbf{i}, j)]$、$X_r^{\langle j \rangle} := X_r[\phi_r(\mathbf{i})]^{\langle j \rangle}$ 和 $R_{j_0}^{\langle j_f \rangle} := \mathcal{R}(f, 0 \preceq j' \preceq j_0, g(X_r^{\langle j_f \rangle}, C_{j'}))$。
+
+**命题**：若 $f$ 满足结合律，且 $h$ 满足公理 1 和公理 2，则对每个前缀 $0 \preceq j_0$ 和任意两个状态标签 $j_f, j_t$，有：
+
+$$
+h\Bigl(R_{j_0}^{\langle j_f \rangle},\; X_r^{\langle j_f \rangle},\; X_r^{\langle j_t \rangle}\Bigr) = R_{j_0}^{\langle j_t \rangle}.
+$$
+
+**证明**（对 $j_0$ 作归纳）：
+- **归纳基础（$j_0 = 0$）**：$R_0^{\langle j_f \rangle} = g(X_r^{\langle j_f \rangle}, C_0)$，因此由公理 1 直接得到 $h(g(X_r^{\langle j_f \rangle}, C_0), X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}) = g(X_r^{\langle j_t \rangle}, C_0) = R_0^{\langle j_t \rangle}$。
+- **归纳步骤（$j \to \text{next}(j)$）**：由 $f$ 的结合律，$R_{\text{next}(j)}^{\langle j_f \rangle} = R_j^{\langle j_f \rangle} \mathbin{\odot_f} g(X_r^{\langle j_f \rangle}, C_{\text{next}(j)})$。应用 $h$ 得：
+  $$
+  \begin{aligned}
+  h\Bigl(R_{\text{next}(j)}^{\langle j_f \rangle},\; X_r^{\langle j_f \rangle},\; X_r^{\langle j_t \rangle}\Bigr)
+  &\overset{\text{Axiom 2}}{=} h\Bigl(R_j^{\langle j_f \rangle}, X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}\Bigr) \;\mathbin{\odot_f}\; h\Bigl(g\bigl(X_r^{\langle j_f \rangle}, C_{\text{next}(j)}\bigr), X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}\Bigr) \\
+  &\overset{\text{IH + Axiom 1}}{=} R_j^{\langle j_t \rangle} \;\mathbin{\odot_f}\; g\bigl(X_r^{\langle j_t \rangle}, C_{\text{next}(j)}\bigr) \;=\; R_{\text{next}(j)}^{\langle j_t \rangle}. \qquad \blacksquare
+  \end{aligned}
+  $$
+
+
+
+### 代码解释
+
+这样我们可以把前面的理论写为以下代码
+
+```python
+def f(a, b):
+    return a + b
+
+def g(r, c):
+    return exp(c - r)
+
+def h(t, r, r_next):
+    return t * exp(r - r_next)
+
+for i in range(M):
+    r, t = -inf, 0.0
+    for j in range(N):
+        c = x[i, j]
+        r_next = max(r, c)
+        t = f(h(t, r, r_next), g(r_next, c))
+        r = r_next
+    for j in range(N):
+        out[i, j] = g(r, x[i, j]) / t
+```
+
+Neptune 从单个样本入手。假设一行输入非空且每个值都有限。在实数运算下，已知某一项的贡献 $y=e^{c-r}$，就能反推出 $c=\log y+r$。把它代回新基准下的表达式，样本 $c$ 就消去了。
+
+$$
+g(r',c)=e^{\log y+r-r'}=y\,e^{r-r'}.
+$$
+
+这给出了候选修正函数。推导时用到的对数也随之消去，生成的代码只需要计算缩放因子，再做一次乘法。
+
+为什么一项的修正公式能直接用在整行的部分和上？论文给出了两个可以分别检查的条件。[Neptune §4.1，公式 3–5](https://arxiv.org/html/2510.08726v2#S4.SS1)
+
+1. **修正单项等价于换用新基准重算。** $h(g(r,c),r,r')=g(r',c)$。
+2. **修正与合并可以交换顺序。** $h(f(a,b),r,r')=f(h(a,r,r'),h(b,r,r'))$。
+
+对 Softmax，第二条就是乘法对加法的分配律。所有旧项都乘上同一个因子，因此对总和乘一次就够了。初始空和为零，缩放后仍为零。这也解释了为什么两个 GPU 线程可以各自处理一段输入，最后只交换局部最大值和部分和。
+
+
+## 使用情况举例
+
+| 算子 / 情形 | 归约运算符 $f$ | 归约项 $g$ | 前缀 $t$ | 状态 $r \to r'$ | 换元 $C$ / 辅助统计量 $\mathbf{a}$ | 修正函数 $h$ 与定义域条件 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **在线 Softmax** | $a + b$ | $e^{c - r}$ | $\sum_{k \in A} e^{c_k - r}$ | 最大值 $r \to r'$ | $c = x_j$ | $h = t e^{r - r'}$ |
+| **RMSNorm $\to$ 最大值** | $\max(a, b)$ | $c / \sqrt{r + \varepsilon}$ | $\max_{k \in A} g(r, c_k)$ | 平方均值 $r \to r'$ | $c = x_j,\; \varepsilon > 0$ | $h = t \sqrt{r + \varepsilon} / \sqrt{r' + \varepsilon}$（$r, r' \ge 0$ 保证斜率为正） |
+| **注意力值向量加权求和** | $a + b$ | $v e^{z - r}$ | $\sum_{k \in A} v_k e^{z_k - r}$ | 分数最大值 $r \to r'$ | $C = v e^z,\; g_0 = e^{-r} C$ | $h = t e^{r - r'}$（在循环内按 $v e^{z - r'}$ 计算） |
+| **Performer 注意力** | $a + b$ | $\alpha e^{c_1 - r_1 - \beta c_2 c_3} / r_2$ | $\sum_{k \in A} g(\mathbf{r}, \mathbf{c}_k)$ | $(r_1, r_2) \to (r'_1, r'_2)$ | $C = \alpha e^{c_1 - \beta c_2 c_3}$ | $h = t (r_2 / r'_2) e^{r_1 - r'_1}$（$r_2, r'_2 \ne 0$） |
+| **数值稳定的 $L^2$ 范数** | $a + b$ | $(c / r)^2$ | $\sum_{k \in A} (c_k / r)^2$ | 绝对值的最大值 $r \to r'$ | $c = \lvert x_j \rvert \ge 0$ | $h = t (r / r')^2$（要求 $r, r' > 0$） |
+| **平方 ReLU 指数和** | $a + b$ | $e^{r - \operatorname{relu}(c)^2}$ | $\sum_{k \in A} g(r, c_k)$ | 标量 $r \to r'$ | $C = \operatorname{relu}(c)^2$ | $h = t e^{r' - r}$ |
+| **平移求和** *（单独不可解）* | $a + b$ | $c + r$ | $\sum_{k \in A} (c_k + r)$ | 偏移量 $r \to r'$ | 缺少计数：$[0]$ 和 $[0,0]$ 都得到 $t=0$（此时 $r=0$） | 不存在 $h(t, r, r')$，加入 $\mathbf{a} = n$ 后可得 $t + n(r' - r)$ |
+| **一般平方差** *（单独不可解）* | $a + b$ | $(c - r)^2$ | $\sum_{k \in A} (c_k - r)^2$ | 任意参考值 $r \to r'$ | 符号丢失：$c = \pm 1$ 都得到 $t = 1$（此时 $r = 0$） | 不存在 $h(t, r, r')$，加入 $(n, u)$ 后可得 $t + 2(r - r')u + n(r - r')^2$ |
+| **过零缩放** *（在 $0$ 处不可解）* | $a + b$ | $r c$ | $r \sum_{k \in A} c_k$ | 缩放因子 $r \to r'$ | $r = 0$ 会抹去 $\sum c_k$ 的信息（$c=1$ 和 $c=2$ 都得到 $t=0$） | 要求 $r \ne 0$（$h = t r' / r$）或保留原始和 $S_1 = \sum c_k$ |
+| **Chan / Welford 方差**（[特例](auxiliary-statistics-repair.md#chan-welford)） | $a + b$ | $(c - \mu)^2$ | $\sum_{k \in A} (c_k - \mu)^2$ | 同源均值 $\mu \to \mu'$ | $\mathbf{a} = n = \lvert A \rvert$，不变量 $S_1 = n\mu \implies u = 0$ | $h(t, \mu, \mu', n) = t + n(\mu - \mu')^2$ |
+
+
+## 扩展适用情况
+
+如果 $g$ 对样本可逆，就可以像上面那样先求逆，再代入新基准。对一部分不可逆的表达式，Neptune 还能通过换元找到修正公式。论文也给出了一个求解器未能自动处理的例子，即同时计算均值和方差。Welford 算法已经说明这件事可以单趟完成，问题在于编译器怎样从原始表达式推导出这种算法。[Neptune §4.2](https://arxiv.org/html/2510.08726v2#S4.SS2)
+
+### 方差
+
+设一块数据 $B$ 的均值为 $m$，离差平方和为 $S_B(m)=\sum_{i\in B}(x_i-m)^2$。考虑两块数据 `[0, 0]` 和 `[0, 0, 0]`。它们的均值和离差平方和都是零。现在把计算中心移到 1，前一块的平方和变成 2，后一块变成 3。
+
+如果沿用上面的 `h(t, r, r_next)`，两次调用拿到的参数都是 `(0, 0, 1)`，却要给出不同结果。**缺少的信息是样本数。**
+
+令 $\delta=m-m'$，将新中心下的平方项展开，再按块求和。
+
+$$
+S_B(m')=S_B(m)+2\delta\sum_{i\in B}(x_i-m)+|B|\delta^2.
+$$
+
+因为 $m$ 恰好是这批样本的均值，中间那一项为零。只要知道旧块的样本数 $n=|B|$，修正函数就可以写成
+
+```python
+def h(t, m, m_next, n):
+    return t + n * (m - m_next) ** 2
+```
+
+这里的 `n` 只统计已经进入 `t` 的样本。加入新样本时，先用旧计数修正历史和，再加上新样本相对于新均值的平方偏差。NeptuneCAS 在 Lean 中验证了这条公式，也检查了它依赖的两个前提，即均值与平方和来自同一批样本，且计数可以精确表示。
+
+### 带权中心化需要额外计算权重和
+
+有些统计量可以直接从分块大小得到，有些则要从数据里算出来。例如，下面这段 Burn 代码先求每行均值，再按权重累加每个元素与均值的差。
+
+```rust
+let centered = x.clone() - x.mean_dim(1);
+let u = (q * centered).sum_dim(1);
+```
+
+把中心从 $m$ 移到 $m'$，第 $i$ 项就增加 $q_i(m-m')$。要修正整块的结果，还需要这批样本的权重和 $\sum_i q_i$。取初始中心为零，可以得到
+
+$$
+u=\sum_i q_i x_i-\frac{\sum_i x_i}{N}\sum_i q_i.
+$$
+
+右侧三个求和彼此独立，可以放进一次归约。这是 mini-neptune 已经接入 Burn 的一项改写。我们的集成测试用两个形状为 `[128, 256]` 的 0/1 张量执行这段计算，同时检查输出和实际编译的 IR。改写前有两个各返回一个值的 `linalg.reduce`，改写后只有一个，返回三个值。**多维护一个权重和，消除了等待最终均值再扫描输入的依赖。**
+
+## 具体实现
+
+### Burn 上的 fuser 插件
+
+应用在 Burn 启动第一条融合流之前调用 `mini_neptune::install()?`，为 CubeCL 后端注册插件。模型作者可以继续使用 `softmax`、`mean_dim` 和 `sum_dim` 等普通张量操作。
+
+Burn 把操作流 `OperationIr` 交给融合器。mini-neptune 跟踪张量的来源、使用者和片段外仍需保留的输出，根据可能节省的中间读写给候选片段评分。Burn 选中片段后，插件将它导入 pliron-linalg。这里保留了张量之间的数据依赖，也记录了每个操作读取的坐标和归约轴。
+
+刚才方差公式里的交叉项能否消去，取决于均值和平方和是否覆盖同一批样本。编译器可以沿着 Linalg 的索引映射检查这一点。即使输入是方阵，按行和按列归约产生的结果长度相同，两个操作读取的元素也不同。
+
+确认改写成立后，插件把新的归约状态和合并公式写回 Linalg。随后，lowering 根据设备和张量形状安排工作组、临时缓冲区与矩阵库调用，通过 CubeCL 执行。把代数改写放在设备调度之前，同一条修正公式就可以用于不同的分块方式。
+
+### 用 Lean 实现 NeptuneCAS
+
+Rust 端把归约表达式、变量角色、定义域和已经确认的样本关系整理成 `RepairProblem`。NeptuneCAS 在 Lean 里把这个问题分给三个模块。
+
+| 模块 | 职责 |
+| --- | --- |
+| `Define` | 定义表达式怎样求值，以及一个分块上的和、均值和计数分别代表什么。 |
+| `Solver` | 尝试构造标量修正函数。需要辅助统计量时，提出候选公式和缺少的统计量。 |
+| `Verification` | 检查候选公式和使用前提，验证修正后的分块结果等价于按新基准重新计算。 |
+
+以带权中心化为例，求解器可以请求权重和。Rust 端负责核对这个和对应的样本、归约轴和数值范围，再决定是否复用已有结果或补算。验证器和求解器分别依赖 `Define`，因此可以独立检查求解器给出的候选方案。
+
+这里有一条重要的精度边界。实数运算下，$\sum q_i x_i-m\sum q_i$ 与 $\sum q_i(x_i-m)$ 相等。在 FP32 下，如果前式的两项都很大且十分接近，相减可能丢失有效数字。当前带权中心化改写要求编译器能确认相关中间值在 FP32 中精确表示。对于更一般的浮点输入，我们还需要给出可检查的误差界。
+
+### MiniMax H3 的性能数据
+
+【放一个github的文档链接，mininfer】
+
+我们用 Rust 和 Burn 实现了 `minimax-h3`，默认启用 mini-neptune。下表是  case 01 的性能测试数据：
+
+| 阶段 | 关闭插件 | 启用插件 | 节省时间 |
+| --- | ---: | ---: | ---: |
+| 9 次 DiT 去噪 | 86.32 秒 | 58.02 秒 | 28.30 秒 |
+| 视频解码 | 16.77 秒 | 12.31 秒 | 4.46 秒 |
+| 端到端生成 | 125.35 秒 | 93.64 秒 | 31.71 秒 |
