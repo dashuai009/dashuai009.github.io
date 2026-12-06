@@ -10,7 +10,7 @@ lang: "zh"
 
 **mini-neptune 是我们为 Burn 框架开发的算子自动融合的插件。** 我们复现了 [neptune](https://arxiv.org/abs/2510.08726) 的核心理论，将存在数据依赖关系的reduce运算，比如online sfotmax，进行自动融合。
 
-仓库地址：![mini-neptune](https://github.com/mininfer/mini-neptune)
+仓库地址：[mini-neptune](https://github.com/mininfer/mini-neptune)
 
 通常，框架侧会将如下常用函数实现为更高效的 online 的计算流程：
 ```rust
@@ -113,9 +113,9 @@ $$
    $$
    h(x + y, r, r') = x + y + (r' - r) \neq (x + r' - r) + (y + r' - r) = x + y + 2(r' - r).
    $$
-   如果不记录项数 $k$（一个[辅助统计量](auxiliary-statistics-repair.md)），仅凭 $t$ 无法确定要加上多少个 $r' - r$。
-3. **步骤 3　对非单射项和多输入项进行换元（论文第 4.2 节）**：
-   实际的机器学习内核经常对 $\mathbf{c}$ 应用不可逆或具有多个输入的表达式，例如 $g(r, c) = \exp(r - \operatorname{relu}^2(c))$，或 SoftCap Attention 中的 $g(m, (q, k, b)) = \exp(\tau \tanh(q \cdot k / \tau) + b - m)$。由于 $\mathbf{c}$ 在状态更新 $\mathbf{r} \to \mathbf{r}'$ 的过程中保持不变，可以将与状态无关的极大子表达式折叠为单个符号 $C := g_c(\mathbf{c})$，使得 $g(\mathbf{r}, \mathbf{c}) \equiv g_0(\mathbf{r}, C)$。这样就只需对外层函数 $g_0$ 求逆：
+   如果不记录循环次数 $k$，仅凭 $t$ 无法确定要加上多少个 $r' - r$。
+3. **步骤 3 换元（论文第 4.2 节）**：
+   深度学习实际的算子中，求不出关于 $\mathbf{c}$ 的逆，例如 $g(r, c) = \exp(r - \operatorname{relu}^2(c))$，或 SoftCap Attention 中的 $g(m, (q, k, b)) = \exp(\tau \tanh(q \cdot k / \tau) + b - m)$。由于 $\mathbf{c}$ 在更新 $\mathbf{r} \to \mathbf{r}'$ 的过程中保持不变，可以将关于 $c$ 的极大子表达式折叠为单个符号 $C := g_c(\mathbf{c})$，使得 $g(\mathbf{r}, \mathbf{c}) \equiv g_0(\mathbf{r}, C)$。这样就只需对外层函数 $g_0$ 求逆：
    $$
    h(t, \mathbf{r}, \mathbf{r}') = g_0\bigl(\mathbf{r}',\; g_0^{-1}(\mathbf{r}, t)\bigr).
    $$
@@ -203,7 +203,7 @@ $$
 
 ## 具体实现
 
-代码：![mini-neptune](https://github.com/mininfer/mini-neptune.git)
+代码：[mini-neptune](https://github.com/mininfer/mini-neptune.git)
 
 ### Burn 上的 fuser 插件
 
@@ -231,7 +231,7 @@ Rust 端把归约表达式、变量角色、定义域和已经确认的样本关
 
 ### MiniMax H3 的性能数据
 
-我们用 Rust 和 Burn 实现了 ![`minimax-h3`的推理引擎](https://github.com/mininfer/minimax-h3)，默认启用 mini-neptune。下表是在 case 01 的性能测试数据：
+我们用 Rust 和 Burn 实现了 [`minimax-h3`的推理引擎](https://github.com/mininfer/minimax-h3)，默认启用 mini-neptune。下表是在 case 01 的性能测试数据：
 
 | Metric | ComfyUI | Our engine, Mini-Neptune disabled | Our engine, Mini-Neptune enabled |
 | :--- | ---: | ---: | ---: |
