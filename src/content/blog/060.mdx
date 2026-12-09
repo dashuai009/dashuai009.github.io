@@ -124,6 +124,7 @@ $$
 
 ### 引理 4.3（标签更新引理）
 
+我们可以使用归纳法证明正确性。
 固定外层映射坐标 $\mathbf{i}$，记 $C_j := C[\phi_c(\mathbf{i}, j)]$、$X_r^{\langle j \rangle} := X_r[\phi_r(\mathbf{i})]^{\langle j \rangle}$ 和 $R_{j_0}^{\langle j_f \rangle} := \mathcal{R}(f, 0 \preceq j' \preceq j_0, g(X_r^{\langle j_f \rangle}, C_{j'}))$。
 
 **命题**：若 $f$ 满足结合律，且 $h$ 满足公理 1 和公理 2，则对每个前缀 $0 \preceq j_0$ 和任意两个状态标签 $j_f, j_t$，有：
@@ -169,6 +170,49 @@ for i in range(M):
     for j in range(N):
         out[i, j] = g(r, x[i, j]) / t
 ```
+
+## separable 的 bug
+
+考虑以下两趟归约计算过程（归约长度 `N = 6`）：
+
+```python
+x = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+
+max_x = max(x)          # 1.0
+z = sum(y * max_x)      # (1 + 2 + 3 + 4 + 5 + 6) * 1.0 = 21.0
+```
+
+在原始两趟计算中，第一趟先扫完整个 `x` 得到全局最大值 `max_x = 1.0`，第二趟再计算加权和，**正确结果为 `z = 21.0`**。
+
+利用前面的乘法可分离（multiplicative separability）快速路径推导单趟在线修复：
+- 消费者归约函数为 `f(a, b) = a + b`；
+- 逐元素映射为 $g(r, c) = r \cdot c = \alpha(r)\beta(c)$，其中状态因子 $\alpha(r) = r$，元素因子 $\beta(c) = c$；
+- 快速路径未检查旧状态因子 $\alpha(r)$ 是否可能为 `0`，直接两边同除以 $\alpha(r)$ 构造出修复函数：
+  $$h(t, r, r_{\text{next}}) = t \cdot \frac{\alpha(r_{\text{next}})}{\alpha(r)} = t \cdot \frac{r_{\text{next}}}{r}$$
+
+对应的单趟融合代码如下：
+
+```python
+def f(a, b):
+    return a + b
+
+def g(r, c):
+    return r * c
+
+def h(t, r, r_next):
+    return t * (r_next / r)
+
+r, t = -inf, 0.0
+for j in range(N):
+    c = y[j]
+    r_next = max(r, x[j])
+    t = f(h(t, r, r_next), g(r_next, c))
+    r = r_next
+z = t
+```
+
+将 `x = [0, 0, 0, 1, 1, 1]`、`y = [1, 2, 3, 4, 5, 6]` 代入上述单趟循环， 在 `r == 0`时会触发除以0的问题，结果为 `NaN`。乘法的separable路径 $h(t, r, r_{\text{next}}) = t \cdot \frac{\alpha(r_{\text{next}})}{\alpha(r)}$ 成立的严格前提是**在所有可达中间状态上 $\alpha(r) \neq 0$**，从而保证旧状态没有抹除历史样本和 $\sum \beta(c)$。对于 Softmax 的 $\alpha(r) = \exp(-r)$ 或 $\alpha(r) = 1 + r^2$，该非零条件恒成立；但对于 $\alpha(r) = r$ 这类可能取 `0` 的因子，编译器若无法在静态定义域上证明分母非零，必须拒绝这条在线重缩放路径（保留两趟归约，或改写为独立累加 $\sum y_j$ 后在归约尾声再乘 $\max(x)$）。
 
 
 ## 使用情况举例
